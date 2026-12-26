@@ -310,6 +310,10 @@ func (h *SMSHandler) ExportSMS(c *gin.Context) {
 	fmt.Fprintln(w, "id,iccid,phone,content,timestamp,type,is_read")
 	for _, s := range smsList {
 		content := strings.ReplaceAll(s.Content, "\"", "\"\"")
+	// Prevent CSV/formula injection: prefix dangerous leading characters.
+	if len(content) > 0 && (content[0] == '=' || content[0] == '+' || content[0] == '-' || content[0] == '@') {
+		content = "'" + content
+	}
 		fmt.Fprintf(w, "%d,%s,%s,\"%s\",%s,%s,%t\n", s.ID, s.ICCID, s.Phone, content, s.Timestamp.Format(time.RFC3339), s.Type, s.IsRead)
 	}
 }

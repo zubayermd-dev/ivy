@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -536,6 +537,12 @@ func (h *ModemHandler) SetOperator(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
+var rawDialNumberPattern = regexp.MustCompile(`^[0-9*#+]+$`)
+
+func workerDialNumberOK(num string) bool {
+	return rawDialNumberPattern.MatchString(num)
+}
+
 func (h *ModemHandler) ExecuteAT(c *gin.Context) {
 	h.executeCommand(c, 10*time.Second)
 }
@@ -613,7 +620,8 @@ func (h *ModemHandler) executeCommand(c *gin.Context, timeout time.Duration) {
 		num = strings.TrimPrefix(num, "atd")
 		num = strings.TrimSuffix(num, ";")
 		num = strings.TrimSpace(num)
-		if num != "" {
+		// Only log if the number looks like a phone number (avoid logging garbage).
+		if num != "" && workerDialNumberOK(num) {
 			w.LogOutgoingCall(num)
 		}
 	}

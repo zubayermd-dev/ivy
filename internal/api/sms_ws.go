@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
@@ -10,7 +11,16 @@ import (
 	"github.com/zubayermd-dev/ivy/internal/model"
 )
 
-var smsUpgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+var smsUpgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true // Allow non-browser clients
+		}
+		host := r.Host
+		return strings.Contains(origin, host) || strings.Contains(origin, "localhost") || strings.Contains(origin, "127.0.0.1")
+	},
+}
 
 var (
 	smsClients   = make(map[*websocket.Conn]bool)

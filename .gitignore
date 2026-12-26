@@ -19,9 +19,12 @@ config.yaml
 .DS_Store
 
 # Binaries
-ivy
-ivy-cli
+/ivy
+/ivy-cli
 *.exe
 
 # Secrets
 .jwt_secret
+
+# Admin password files (generated per-run)
+.admin_pw_*
