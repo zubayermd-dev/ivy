@@ -135,10 +135,11 @@ func APIKeyAllowedOnly() gin.HandlerFunc {
 
 // Simple in-memory rate limiter
 type rateLimiter struct {
-	requests map[string][]time.Time
-	mu       sync.Mutex
-	limit    int
-	window   time.Duration
+	requests    map[string][]time.Time
+	mu          sync.Mutex
+	limit       int
+	window      time.Duration
+	lastCleanup time.Time
 }
 
 var loginLimiter = &rateLimiter{
@@ -154,8 +155,25 @@ func (rl *rateLimiter) Allow(key string) bool {
 	now := time.Now()
 	windowStart := now.Add(-rl.window)
 
+	// Periodically evict stale keys to keep the map bounded.
+	if rl.lastCleanup.IsZero() || now.Sub(rl.lastCleanup) > rl.window {
+		for k, ts := range rl.requests {
+			alive := false
+			for _, t := range ts {
+				if t.After(windowStart) {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				delete(rl.requests, k)
+			}
+		}
+		rl.lastCleanup = now
+	}
+
 	reqs := rl.requests[key]
-	valid := make([]time.Time, 0)
+	valid := make([]time.Time, 0, len(reqs))
 	for _, t := range reqs {
 		if t.After(windowStart) {
 			valid = append(valid, t)
@@ -163,6 +181,7 @@ func (rl *rateLimiter) Allow(key string) bool {
 	}
 
 	if len(valid) >= rl.limit {
+		rl.requests[key] = valid
 		return false
 	}
 

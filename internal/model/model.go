@@ -12,6 +12,8 @@ type User struct {
 	PasswordHash  string         `gorm:"not null" json:"-"`
 	Role          string         `gorm:"default:'user'" json:"role"` // admin, user
 	AllowedModems string         `json:"allowed_modems"`             // Comma separated ICCIDs, or "*"
+	TOTPSecret    string         `gorm:"default:''" json:"-"`
+	TOTPEnabled   bool           `gorm:"default:false" json:"totp_enabled"`
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 	DeletedAt     gorm.DeletedAt `gorm:"index" json:"-"`
@@ -82,6 +84,45 @@ type SMS struct {
 	RawPDU    string    `json:"raw_pdu,omitempty"` // For debugging
 	SimIndex  int       `gorm:"default:0" json:"sim_index,omitempty"` // SIM storage index for deletion
 	CreatedAt time.Time `json:"created_at"`
+}
+
+type ScheduledSMS struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	ICCID     string    `gorm:"index;not null;column:iccid" json:"iccid"`
+	Phone     string    `gorm:"not null" json:"phone"`
+	Message   string    `gorm:"not null" json:"message"`
+	SendAt    time.Time `gorm:"index;not null" json:"send_at"`
+	Status    string    `gorm:"default:'pending'" json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type Contact struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Phone     string    `gorm:"uniqueIndex;not null" json:"phone"`
+	Name      string    `gorm:"not null" json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type WebhookLog struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	WebhookID uint      `gorm:"index" json:"webhook_id"`
+	SMSID     uint      `gorm:"index" json:"sms_id"`
+	Status    int       `json:"status"`
+	Response  string    `json:"response"`
+	Attempt   int       `json:"attempt"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type CallRecord struct {
+	ID          uint      `gorm:"primaryKey" json:"id"`
+	ICCID       string    `gorm:"index;not null;column:iccid" json:"iccid"`
+	PhoneNumber string    `gorm:"index;not null" json:"phone_number"`
+	Direction   string    `gorm:"index;not null" json:"direction"` // incoming, outgoing, missed
+	Timestamp   time.Time `gorm:"index" json:"timestamp"`
+	Duration    int       `gorm:"default:0" json:"duration"` // seconds
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type Webhook struct {

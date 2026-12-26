@@ -1,9 +1,7 @@
 package repository
 
 import (
-	"crypto/md5"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/zubayermd-dev/ivy/internal/model"
@@ -21,29 +19,11 @@ func NewSMSRepository(db *gorm.DB) *SMSRepository {
 	return &SMSRepository{db: db}
 }
 
-// generateHash creates a unique fingerprint for SMS deduplication
-// Uses sender + SMSC timestamp + message body
-func generateHash(phone, content string, timestamp time.Time) string {
-	data := fmt.Sprintf("%s|%s|%s", phone, content, timestamp.Format(time.RFC3339))
-	hash := md5.Sum([]byte(data))
-	return fmt.Sprintf("%x", hash)
-}
-
 func (r *SMSRepository) Create(sms *model.SMS) error {
-	// Deduplication using hash of sender + timestamp + content
-	// Check within 48 hours (carrier may re-deliver old messages)
-	hash := generateHash(sms.Phone, sms.Content, sms.Timestamp)
-
+	// Deduplication: carrier may re-deliver old messages. Treat a message as a
+	// duplicate when the same phone + content + iccid was already stored within
+	// the last 48 hours.
 	return r.db.Transaction(func(tx *gorm.DB) error {
-		// Check for duplicate hash within 48 hours
-		since := time.Now().Add(-48 * time.Hour)
-		var count int64
-		tx.Model(&model.SMS{}).
-			Where("iccid = ? AND created_at > ?", sms.ICCID, since).
-			Count(&count)
-
-		// Manual hash check since we don't have a hash column yet
-		// Check by phone + content + timestamp proximity
 		var existing model.SMS
 		err := tx.Where("phone = ? AND content = ? AND iccid = ?",
 			sms.Phone, sms.Content, sms.ICCID).
@@ -51,15 +31,16 @@ func (r *SMSRepository) Create(sms *model.SMS) error {
 			First(&existing).Error
 
 		if err == nil {
-			// Check if timestamps are within 48 hours
 			diff := sms.Timestamp.Sub(existing.Timestamp)
 			if diff < 0 {
 				diff = -diff
 			}
 			if diff < 48*time.Hour {
-				logger.Log.Infof("[Dedup] Skipped duplicate SMS from %s: %s (hash: %s)", sms.Phone, sms.Content, hash)
+				logger.Log.Infof("[Dedup] Skipped duplicate SMS from %s", sms.Phone)
 				return ErrDuplicate
 			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
 
 		return tx.Create(sms).Error

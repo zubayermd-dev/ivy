@@ -20,6 +20,7 @@ import (
 	"github.com/zubayermd-dev/ivy/internal/config"
 	"github.com/zubayermd-dev/ivy/internal/mccmnc"
 	"github.com/zubayermd-dev/ivy/internal/model"
+	"github.com/zubayermd-dev/ivy/internal/repository"
 	"github.com/zubayermd-dev/ivy/internal/worker"
 	"github.com/zubayermd-dev/ivy/pkg/logger"
 	"golang.org/x/crypto/bcrypt"
@@ -56,6 +57,7 @@ func main() {
 	})
 
 	// 5. Start Worker Manager
+	repository.NewModemRepository(db).MarkAllOffline()
 	wm := worker.NewManager(db)
 	wm.Start()
 	defer wm.Stop()
@@ -108,8 +110,28 @@ func main() {
 
 	// 6. Start Server
 	// Load Templates
-	r.LoadHTMLGlob("web/templates/*")
-	r.Static("/static", "./web/static")
+	worker.SetSMSBroadcast(api.BroadcastSMS)
+	api.BroadcastCall = api.BroadcastCallImpl
+	worker.SetCallBroadcast(api.BroadcastCall)
+	webRoot := "web"
+	if wd, err := os.Getwd(); err == nil {
+		webRoot = wd + "/web"
+	}
+	r.LoadHTMLGlob(webRoot + "/templates/*")
+	r.Static("/static", webRoot+"/static")
+
+	// Metrics endpoint (Prometheus format)
+	r.GET("/metrics", func(c *gin.Context) {
+		var smsCount int64
+		if err := db.Model(&model.SMS{}).Count(&smsCount).Error; err != nil {
+			logger.Log.Warnf("metrics: failed to count SMS: %v", err)
+		}
+		var modemCount int64
+		if err := db.Model(&model.Modem{}).Count(&modemCount).Error; err != nil {
+			logger.Log.Warnf("metrics: failed to count modems: %v", err)
+		}
+		c.String(200, "# HELP ivy_sms_total Total SMS stored\n# TYPE ivy_sms_total counter\nivy_sms_total %d\n# HELP ivy_modems_total Total modems\n# TYPE ivy_modems_total gauge\nivy_modems_total %d\n", smsCount, modemCount)
+	})
 
 	r.GET("/", func(c *gin.Context) {
 		c.HTML(http.StatusOK, "index.html", nil)
@@ -118,6 +140,8 @@ func main() {
 	// Setup Routes
 	mh := api.NewModemHandler(db, wm, callMgr)
 	sh := api.NewSMSHandler(db, wm)
+	cah := api.NewCallHandler(db, wm)
+	ch := api.NewContactHandler(db)
 	wh := api.NewWebhookHandler(db)
 	uh := api.NewUserHandler(db)
 	akh := api.NewAPIKeyHandler(db)
@@ -153,6 +177,21 @@ func main() {
 			authGroup.POST("/modems/:iccid/reboot", mh.Reboot)
 			authGroup.POST("/modems/:iccid/send", mh.SendSMS)
 			authGroup.GET("/sms", sh.ListSMS)
+							authGroup.GET("/sms/ws", api.SMSWebSocket)
+				authGroup.GET("/calls", cah.ListCalls)
+				authGroup.GET("/calls/ws", api.CallWebSocket)
+				authGroup.POST("/modems/:iccid/calls/sync", cah.SyncFromModem)
+
+			authGroup.GET("/sms/export", sh.ExportSMS)
+			authGroup.POST("/sms/schedule", sh.CreateScheduled)
+			authGroup.GET("/sms/schedule", sh.ListScheduled)
+			authGroup.DELETE("/sms/schedule/:id", sh.DeleteScheduled)
+	authGroup.GET("/contacts", ch.ListContacts)
+	authGroup.POST("/contacts", ch.CreateContact)
+				authGroup.DELETE("/contacts/:id", ch.DeleteContact)
+		authGroup.POST("/users/totp/enable", uh.EnableTOTP)
+			authGroup.POST("/users/totp/verify", uh.VerifyTOTP)
+			authGroup.POST("/users/totp/disable", uh.DisableTOTP)
 			authGroup.DELETE("/sms/:id", sh.DeleteSMS)
 			authGroup.DELETE("/sms/phone", sh.DeleteByPhone)
 			authGroup.POST("/sms/read", sh.MarkAsRead)
@@ -165,8 +204,10 @@ func main() {
 				adminGroup.GET("/webhooks", wh.ListWebhooks)
 				adminGroup.POST("/webhooks", wh.CreateWebhook)
 				adminGroup.DELETE("/webhooks/:id", wh.DeleteWebhook)
+				adminGroup.GET("/webhooks/logs", wh.ListWebhookLogs)
 				adminGroup.DELETE("/modems/:iccid", mh.DeleteModem)
 
+				adminGroup.GET("/sms/backup", sh.BackupDB)
 				adminGroup.GET("/users", uh.ListUsers)
 				adminGroup.POST("/users", uh.CreateUser)
 				adminGroup.GET("/users/:id/permissions", uh.ListUserPermissions)
@@ -212,7 +253,9 @@ func initDB() *gorm.DB {
 
 	// Init Admin
 	var count int64
-	db.Model(&model.User{}).Count(&count)
+	if err := db.Model(&model.User{}).Count(&count).Error; err != nil {
+		logger.Log.Warnf("Failed to count users: %v", err)
+	}
 	if count == 0 {
 		// Generate random password
 		const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -240,10 +283,10 @@ func initDB() *gorm.DB {
 		}
 		db.Create(&admin)
 
-		// Write password to a random-named file for security
+		// Write password to a random-named file for security, next to the binary.
 		randSuffix := make([]byte, 4)
 		rand.Read(randSuffix)
-		pwFile := fmt.Sprintf("/opt/ivy/.admin_pw_%x", randSuffix)
+		pwFile := fmt.Sprintf(".admin_pw_%x", randSuffix)
 		if err := os.WriteFile(pwFile, []byte(randPw), 0600); err != nil {
 			logger.Log.Errorf("Failed to write initial admin password to file: %v", err)
 			logger.Log.Warnf("INITIAL ADMIN CREATED. Check logs for password.")
@@ -262,7 +305,7 @@ func autoMigrateSchema(db *gorm.DB) error {
 	if err := migrateLegacyUserModemPermissionColumns(db); err != nil {
 		return err
 	}
-	return db.AutoMigrate(&model.User{}, &model.Modem{}, &model.SMS{}, &model.Webhook{}, &model.UserModemPermission{}, &model.APIKey{})
+	return db.AutoMigrate(&model.User{}, &model.Modem{}, &model.SMS{}, &model.Webhook{}, &model.UserModemPermission{}, &model.APIKey{}, &model.ScheduledSMS{}, &model.Contact{}, &model.WebhookLog{}, &model.CallRecord{})
 }
 
 func migrateLegacyModemSIPColumns(db *gorm.DB) error {

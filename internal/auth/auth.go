@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/rand"
 	"errors"
+	"log"
 	"os"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 var secretKey []byte
 
-const secretFile = "/opt/ivy/.jwt_secret"
+const secretFile = ".jwt_secret"
 
 func init() {
 	// Try to load from environment
@@ -32,7 +33,9 @@ func init() {
 	if _, err := rand.Read(secretKey); err != nil {
 		panic("failed to generate JWT secret: " + err.Error())
 	}
-	os.WriteFile(secretFile, secretKey, 0600)
+	if err := os.WriteFile(secretFile, secretKey, 0600); err != nil {
+		log.Printf("Warning: failed to persist JWT secret: %v", err)
+	}
 }
 
 type Claims struct {

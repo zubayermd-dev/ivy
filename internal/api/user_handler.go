@@ -4,8 +4,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/pquerna/otp/totp"
 	"github.com/zubayermd-dev/ivy/internal/auth"
 	"github.com/zubayermd-dev/ivy/internal/model"
 	"gorm.io/gorm"
@@ -40,6 +42,7 @@ func (h *UserHandler) Login(c *gin.Context) {
 	var creds struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
 	}
 	if err := c.ShouldBindJSON(&creds); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -67,6 +70,18 @@ func (h *UserHandler) Login(c *gin.Context) {
 		// For now, let's keep it strict.
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
 		return
+	}
+
+	if user.TOTPEnabled {
+		if creds.TOTPCode == "" {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "TOTP required", "totp_required": true})
+			return
+		}
+		valid, err := totp.ValidateCustom(creds.TOTPCode, user.TOTPSecret, time.Now(), totp.ValidateOpts{})
+		if err != nil || !valid {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid TOTP code"})
+			return
+		}
 	}
 
 	token, err := auth.GenerateToken(&user)
@@ -196,6 +211,82 @@ func (h *UserHandler) ListUserPermissions(c *gin.Context) {
 		"allowed_modems": user.AllowedModems,
 		"permissions":    perms,
 	})
+}
+
+func (h *UserHandler) EnableTOTP(c *gin.Context) {
+	userObj, exists := c.Get("user")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	user := userObj.(*model.User)
+
+	key, err := totp.Generate(totp.GenerateOpts{
+		Issuer:      "Ivy",
+		AccountName: user.Username,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	user.TOTPSecret = key.Secret()
+	user.TOTPEnabled = false
+	if err := h.db.Save(user).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"secret": key.Secret(),
+		"url":    key.URL(),
+	})
+}
+
+func (h *UserHandler) VerifyTOTP(c *gin.Context) {
+	userObj, exists := c.Get("user")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	user := userObj.(*model.User)
+
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	valid, err := totp.ValidateCustom(req.Code, user.TOTPSecret, time.Now(), totp.ValidateOpts{})
+	if err != nil || !valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid code"})
+		return
+	}
+
+	user.TOTPEnabled = true
+	if err := h.db.Save(user).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "enabled"})
+}
+
+func (h *UserHandler) DisableTOTP(c *gin.Context) {
+	userObj, exists := c.Get("user")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	user := userObj.(*model.User)
+	user.TOTPEnabled = false
+	user.TOTPSecret = ""
+	if err := h.db.Save(user).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "disabled"})
 }
 
 func (h *UserHandler) replaceUserPermissions(userID uint, allowedModems string, inputs []permissionInput) error {

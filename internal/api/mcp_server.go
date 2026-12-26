@@ -196,7 +196,9 @@ func (s *MCPHTTPServer) verifyAPIKeyToken(ctx context.Context, token string, req
 		return nil, fmt.Errorf("%w: user not found", sdkauth.ErrInvalidToken)
 	}
 
-	_ = s.db.Model(&model.APIKey{}).Where("id = ?", key.ID).Update("last_used_at", now).Error
+	if err := s.db.Model(&model.APIKey{}).Where("id = ?", key.ID).Update("last_used_at", now).Error; err != nil {
+		logger.Log.Warnf("Failed to update last_used_at for key %d: %v", key.ID, err)
+	}
 
 	expiresAt := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 	if key.ExpiresAt != nil {
@@ -308,7 +310,9 @@ func hydrateSMSContent(db *gorm.DB, smsList []model.SMS) {
 
 		smsList[i].Content = content
 		smsList[i].Phone = msg.OA.Number()
-		_ = db.Updates(&smsList[i]).Error
+		if err := db.Updates(&smsList[i]).Error; err != nil {
+			logger.Log.Warnf("Failed to backfill SMS %d: %v", smsList[i].ID, err)
+		}
 	}
 }
 

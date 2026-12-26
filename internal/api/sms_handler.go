@@ -3,10 +3,15 @@ package api
 import (
 	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/zubayermd-dev/ivy/internal/config"
 	"github.com/zubayermd-dev/ivy/internal/worker"
 	"github.com/zubayermd-dev/ivy/pkg/logger"
 	"github.com/warthog618/sms/encoding/tpdu"
-	"log"
 	"net/http"
 	"strconv"
 
@@ -93,7 +98,10 @@ func (h *SMSHandler) ListSMS(c *gin.Context) {
 	}
 
 	var total int64
-	query.Count(&total)
+	if err := query.Count(&total).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 
 	var smsList []model.SMS
 	offset := (page - 1) * limit
@@ -104,7 +112,11 @@ func (h *SMSHandler) ListSMS(c *gin.Context) {
 
 	for i, s := range smsList {
 		if s.Content == "" && s.Phone == "" {
-			d, _ := hex.DecodeString(s.RawPDU)
+			d, err := hex.DecodeString(s.RawPDU)
+			if err != nil {
+				logger.Log.Warnf("Invalid PDU hex for SMS %d: %v", s.ID, err)
+				continue
+			}
 			// SMSC Address Handling
 			// The first octet is the length of the SMSC field in octets
 			if len(d) > 0 {
@@ -145,10 +157,11 @@ func (h *SMSHandler) ListSMS(c *gin.Context) {
 			if content == "" && len(msg.UD) > 0 {
 				content = fmt.Sprintf("UD Hex: %X", msg.UD)
 			}
-			log.Println(content)
 			smsList[i].Content = content
 			smsList[i].Phone = msg.OA.Number()
-			h.db.Updates(&smsList[i])
+			if err := h.db.Updates(&smsList[i]).Error; err != nil {
+				logger.Log.Warnf("Failed to backfill SMS %d: %v", smsList[i].ID, err)
+			}
 		}
 	}
 
@@ -248,6 +261,190 @@ func (h *SMSHandler) DeleteByPhone(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "deleted", "count": result.RowsAffected})
 }
 
+func (h *SMSHandler) ExportSMS(c *gin.Context) {
+	actor, ok := getActor(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	if actor.APIKey != nil && !actor.APIKey.CanViewSMS {
+		c.JSON(http.StatusForbidden, gin.H{"error": "API key permission denied"})
+		return
+	}
+
+	iccid := c.Query("iccid")
+	allowedForView, err := allowedICCIDsForPermission(h.db, actor.User, PermViewSMS)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "permission check failed"})
+		return
+	}
+	isAdmin := actor.User != nil && actor.User.Role == "admin"
+
+	query := h.db.Model(&model.SMS{})
+	if iccid != "" {
+		if !enforceICCIDPermission(c, h.db, iccid, PermViewSMS) {
+			return
+		}
+		query = query.Where("iccid = ?", iccid)
+	} else {
+		if !isAdmin {
+			if len(allowedForView) == 0 {
+				query = query.Where("1 = 0")
+			} else if !hasWildcardICCID(allowedForView) {
+				query = query.Where("iccid IN ?", allowedForView)
+			}
+		}
+	}
+
+	var smsList []model.SMS
+	if err := query.Order("timestamp desc").Find(&smsList).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.Header("Content-Type", "text/csv")
+	c.Header("Content-Disposition", "attachment; filename=ivy_sms_export.csv")
+
+	w := c.Writer
+	fmt.Fprintln(w, "id,iccid,phone,content,timestamp,type,is_read")
+	for _, s := range smsList {
+		content := strings.ReplaceAll(s.Content, "\"", "\"\"")
+		fmt.Fprintf(w, "%d,%s,%s,\"%s\",%s,%s,%t\n", s.ID, s.ICCID, s.Phone, content, s.Timestamp.Format(time.RFC3339), s.Type, s.IsRead)
+	}
+}
+
+func (h *SMSHandler) BackupDB(c *gin.Context) {
+	actor, ok := getActor(c)
+	if !ok || actor.User == nil || actor.User.Role != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Admin access required"})
+		return
+	}
+
+	dsn := config.AppConfig.Database.DSN
+	if dsn == "" {
+		dsn = "ivy.db"
+	}
+
+	f, err := os.Open(dsn)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database file not found"})
+		return
+	}
+	defer f.Close()
+
+	c.Header("Content-Type", "application/octet-stream")
+	c.Header("Content-Disposition", "attachment; filename=ivy_backup.db")
+	if _, err := io.Copy(c.Writer, f); err != nil {
+		logger.Log.Warnf("BackupDB copy failed: %v", err)
+	}
+}
+
+func (h *SMSHandler) CreateScheduled(c *gin.Context) {
+	actor, ok := getActor(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	if actor.APIKey != nil && !actor.APIKey.CanSendSMS {
+		c.JSON(http.StatusForbidden, gin.H{"error": "API key permission denied"})
+		return
+	}
+
+	var req struct {
+		ICCID   string `json:"iccid"`
+		Phone   string `json:"phone"`
+		Message string `json:"message"`
+		SendAt  string `json:"send_at"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if req.ICCID == "" || req.Phone == "" || req.Message == "" || req.SendAt == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "iccid, phone, message and send_at are required"})
+		return
+	}
+
+	if !enforceICCIDPermission(c, h.db, req.ICCID, PermSendSMS) {
+		return
+	}
+
+	sendAt, err := time.Parse(time.RFC3339, req.SendAt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid send_at format, use RFC3339"})
+		return
+	}
+
+	sms := &model.ScheduledSMS{
+		ICCID:   req.ICCID,
+		Phone:   req.Phone,
+		Message: req.Message,
+		SendAt:  sendAt,
+		Status:  "pending",
+	}
+	if err := h.db.Create(sms).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, sms)
+}
+
+func (h *SMSHandler) ListScheduled(c *gin.Context) {
+	actor, ok := getActor(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	var list []model.ScheduledSMS
+	query := h.db.Model(&model.ScheduledSMS{})
+	if actor.User != nil && actor.User.Role != "admin" {
+		allowed, _ := allowedICCIDsForPermission(h.db, actor.User, PermViewSMS)
+		if len(allowed) > 0 && !hasWildcardICCID(allowed) {
+			query = query.Where("iccid IN ?", allowed)
+		}
+	}
+	if err := query.Order("send_at asc").Find(&list).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (h *SMSHandler) DeleteScheduled(c *gin.Context) {
+	_, ok := getActor(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	idStr := c.Param("id")
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+
+	var sms model.ScheduledSMS
+	if err := h.db.First(&sms, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+
+	if !enforceICCIDPermission(c, h.db, sms.ICCID, PermSendSMS) {
+		return
+	}
+
+	if err := h.db.Delete(&sms).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
+}
+
 func (h *SMSHandler) MarkAsRead(c *gin.Context) {
 	actor, ok := getActor(c)
 	if !ok {
@@ -285,7 +482,9 @@ func (h *SMSHandler) MarkAsRead(c *gin.Context) {
 		query = query.Where("phone = ?", phone)
 	}
 
-	query.Update("is_read", true)
+	if err := query.Update("is_read", true).Error; err != nil {
+		logger.Log.Warnf("Failed to mark SMS read: %v", err)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }

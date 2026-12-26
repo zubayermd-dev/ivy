@@ -28,5 +28,7 @@ func (r *ModemRepository) FindByICCID(iccid string) (*model.Modem, error) {
 }
 
 func (r *ModemRepository) MarkAllOffline() {
-	// Runtime status is in-memory and should not be persisted.
+	// On startup, no modem has been probed yet. Mark every persisted modem as
+	// offline; workers will flip status back to online as they register.
+	_ = r.db.Model(&model.Modem{}).Update("status", "offline").Error
 }

@@ -559,6 +559,16 @@ func (h *ModemHandler) executeCommand(c *gin.Context, timeout time.Duration) {
 		return
 	}
 
+	// Reject control characters that could chain multiple AT commands.
+	if strings.ContainsAny(req.Cmd, "\r\n\x00") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command must not contain CR/LF or NUL"})
+		return
+	}
+	if strings.TrimSpace(req.Cmd) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command is required"})
+		return
+	}
+
 	w := h.wm.GetWorkerByICCID(iccid)
 	if w == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Modem not active (worker not found)"})
@@ -573,8 +583,8 @@ func (h *ModemHandler) executeCommand(c *gin.Context, timeout time.Duration) {
 	// Simple ExecuteAT handles one command.
 	// If the user wants to type commands manually, they might want to "Open Session".
 	// But sticking to the stateless API request:
-	w.SetOccupied(true)
-	defer w.SetOccupied(false)
+	w.SetBusy(true)
+	defer w.SetBusy(false)
 
 	if req.Timeout > 0 {
 		timeout = time.Duration(req.Timeout) * time.Millisecond
@@ -586,11 +596,40 @@ func (h *ModemHandler) executeCommand(c *gin.Context, timeout time.Duration) {
 		return
 	}
 
+	// Track call answer/hangup for call history.
+	cmdUpper := strings.ToUpper(strings.TrimSpace(req.Cmd))
+	if cmdUpper == "ATA" {
+		w.MarkCallAnswered()
+	}
+	if cmdUpper == "ATH" || strings.HasPrefix(cmdUpper, "AT+CHUP") {
+		w.HandleCallEnd("hangup")
+	}
+
+	// Log outgoing calls initiated via raw ATD commands.
+	cmd := strings.TrimSpace(req.Cmd)
+	upper := strings.ToUpper(cmd)
+	if strings.HasPrefix(upper, "ATD") {
+		num := strings.TrimPrefix(cmd, "ATD")
+		num = strings.TrimPrefix(num, "atd")
+		num = strings.TrimSuffix(num, ";")
+		num = strings.TrimSpace(num)
+		if num != "" {
+			w.LogOutgoingCall(num)
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{"response": resp})
 }
 
 func (h *ModemHandler) SendSMS(c *gin.Context) {
 	iccid := c.Param("iccid")
+	if iccid == "auto" {
+		iccid = h.wm.SelectBestModem()
+		if iccid == "" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "No available modem"})
+			return
+		}
+	}
 	if !enforceICCIDPermission(c, h.db, iccid, PermSendSMS) {
 		return
 	}

@@ -28,6 +28,9 @@ type ModemWorker struct {
 	port     serial.Port
 	stop     chan struct{}
 	stopOnce sync.Once
+	done     chan struct{}
+	ready    chan struct{}
+	readyOnce sync.Once
 
 	// Command handling
 	cmdChan    chan commandRequest
@@ -48,10 +51,20 @@ type ModemWorker struct {
 	// Data
 	repo           *repository.ModemRepository
 	smsRepo        *repository.SMSRepository
+	callRepo       *repository.CallRepository
 	webhookService *logic.WebhookService
 	modemMu        sync.RWMutex // protects modem field
 	modem          *model.Modem
 	manager        *Manager
+
+	// Call history tracking
+	lastClipTime      time.Time
+	incomingActive    bool
+	incomingPhone     string
+	incomingRecordID  uint
+	incomingAnswered  bool
+	incomingStart     time.Time
+	callHistoryMu     sync.Mutex
 
 	// Internal
 	rxChan      chan rxMsg
@@ -96,6 +109,27 @@ var (
 )
 
 var dialNumberPattern = regexp.MustCompile(`^[0-9*#+]+$`)
+
+// smsBroadcast pushes a newly received SMS over the WebSocket. It is set once
+// at startup via SetSMSBroadcast and guarded by a mutex for safe access.
+var (
+	smsBroadcastMu sync.Mutex
+	smsBroadcast   func(model.SMS)
+)
+
+// SMSBroadcastFunc returns the configured broadcast function (may be nil).
+func SMSBroadcastFunc() func(model.SMS) {
+	smsBroadcastMu.Lock()
+	defer smsBroadcastMu.Unlock()
+	return smsBroadcast
+}
+
+// SetSMSBroadcast configures the broadcast function used to push new SMS.
+func SetSMSBroadcast(fn func(model.SMS)) {
+	smsBroadcastMu.Lock()
+	defer smsBroadcastMu.Unlock()
+	smsBroadcast = fn
+}
 var networkPattern = regexp.MustCompile(`\(([^)]+)\)`)
 var operatorPattern = regexp.MustCompile(`^[a-zA-Z0-9\s\-\(\)]+$`)
 
@@ -103,10 +137,13 @@ func NewModemWorker(portName string, db *gorm.DB, manager *Manager) *ModemWorker
 	return &ModemWorker{
 		PortName:       portName,
 		stop:           make(chan struct{}),
+		done:           make(chan struct{}),
+		ready:          make(chan struct{}),
 		cmdChan:        make(chan commandRequest, 10),
 		repo:           repository.NewModemRepository(db),
 		smsRepo:        repository.NewSMSRepository(db),
-		webhookService: logic.NewWebhookService(repository.NewWebhookRepository(db)),
+		callRepo:       repository.NewCallRepository(db),
+		webhookService: logic.NewWebhookService(repository.NewWebhookRepository(db), db),
 		manager:        manager,
 		rxChan:         make(chan rxMsg, 100), // Buffer to prevent blocking reader
 		triggerChan:    make(chan struct{}, 1),
@@ -134,8 +171,21 @@ func (w *ModemWorker) setModem(m *model.Modem) {
 }
 
 func (w *ModemWorker) Start() {
-	go w.runLoop()
-	go w.logicLoop()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); w.runLoop() }()
+	go func() { defer wg.Done(); w.logicLoop() }()
+	go func() { wg.Wait(); close(w.done) }()
+}
+
+func (w *ModemWorker) Done() <-chan struct{} { return w.done }
+func (w *ModemWorker) IsDone() bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (w *ModemWorker) runLoop() {
@@ -340,15 +390,30 @@ func (w *ModemWorker) IsStopped() bool {
 
 func (w *ModemWorker) initModem() {
 	go func() {
-		// Wait for loop start
-		time.Sleep(2 * time.Second)
+		defer w.readyOnce.Do(func() { close(w.ready) })
+
+		// The command loop is already running (runLoop started it before
+		// calling initModem), so probe immediately instead of waiting.
 
 		// 0. Probe Check
-		// Send "AT" to check if device is responsive as a modem
-		_, err := w.ExecuteATSilent("AT", 2*time.Second)
-		if err != nil {
-			logger.Log.Warnf("[%s] Probe failed (AT timeout/error): %v. Skipping port.", w.PortName, err)
-			w.Stop() // Optional: Stop the worker to release resources
+		// Send "AT" to check if device is responsive as a modem.
+		// Retry a bounded number of times to tolerate a busy modem (e.g. right
+		// after a restart) instead of permanently giving up on the first timeout.
+		probeOK := false
+		for attempt := 1; attempt <= 3; attempt++ {
+			_, err := w.ExecuteATSilent("AT", 2*time.Second)
+			if err == nil {
+				probeOK = true
+				break
+			}
+			logger.Log.Warnf("[%s] Probe attempt %d/3 failed: %v", w.PortName, attempt, err)
+			if attempt < 3 {
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+		if !probeOK {
+			logger.Log.Warnf("[%s] Probe failed after 3 attempts. Skipping port.", w.PortName)
+			w.Stop()
 			return
 		}
 
@@ -357,6 +422,9 @@ func (w *ModemWorker) initModem() {
 		for _, cmd := range config.AppConfig.Serial.InitATCommands {
 			w.ExecuteAT(cmd, 5*time.Second)
 		}
+
+		// Enable caller ID reporting for incoming calls.
+		w.ExecuteAT("AT+CLIP=1", 2*time.Second)
 
 		// Probe UAC status by QCFG USBCFG
 		if !callingEnabled() {
@@ -406,8 +474,18 @@ func (w *ModemWorker) initModem() {
 					for _, l := range lines {
 						l = strings.TrimSpace(l)
 						if len(l) > 10 && !strings.Contains(l, "OK") && !strings.Contains(l, "AT") {
-							iccid = "IMSI_" + l
-							break
+							// Ensure it is a numeric IMSI, not a stray response line
+							isDigits := true
+							for _, c := range l {
+								if c < '0' || c > '9' {
+									isDigits = false
+									break
+								}
+							}
+							if isDigits {
+								iccid = "IMSI_" + l
+								break
+							}
 						}
 					}
 				}
@@ -429,8 +507,12 @@ func (w *ModemWorker) initModem() {
 			// Check if this port has CNMI set (can receive SMS notifications)
 			cnmiResp, cnmiErr := w.ExecuteAT("AT+CNMI?", 2*time.Second)
 			if cnmiErr == nil && strings.Contains(cnmiResp, "+CNMI:") {
-				// This port can receive notifications - keep it as secondary
+				// This port can receive notifications - keep it as secondary.
+				// It must NOT update modem status or the database; only the primary
+				// worker owns that. It stays alive only to forward +CMTI URCs.
 				logger.Log.Infof("[%s] Port %s has CNMI set, keeping as secondary SMS port", w.PortName, iccid)
+				w.setModem(&model.Modem{ICCID: iccid})
+				return
 			} else {
 				logger.Log.Warnf("[%s] ICCID %s is already managed by another worker. Stopping duplicate.", w.PortName, iccid)
 				w.Stop()
@@ -543,7 +625,6 @@ func (w *ModemWorker) initModem() {
 
 			// After registration, check for any pending SMS on SIM
 			go func() {
-				time.Sleep(2 * time.Second) // Wait for workers to be ready
 				logger.Log.Infof("[%s] Running checkPendingSMS...", w.PortName)
 				w.checkPendingSMS()
 			}()
@@ -606,7 +687,15 @@ func (w *ModemWorker) ExecuteATSilent(cmd string, timeout time.Duration) (string
 
 func (w *ModemWorker) isURC(line string) bool {
 	// List of known URCs
+	trimmed := strings.TrimSpace(line)
+	upper := strings.ToUpper(trimmed)
 	if strings.HasPrefix(line, "+CMTI:") || strings.HasPrefix(line, "+CREG:") {
+		return true
+	}
+	if upper == "RING" || strings.HasPrefix(upper, "+CLIP:") {
+		return true
+	}
+	if upper == "NO CARRIER" || upper == "BUSY" || upper == "NO ANSWER" || upper == "CONNECT" {
 		return true
 	}
 	if w.shouldHandleCallURC(line) {
@@ -647,6 +736,18 @@ func (w *ModemWorker) handleURC(line string) {
 			}
 			w.getModem().LastSeen = time.Now()
 		}
+	}
+
+	trimmed := strings.TrimSpace(line)
+	upper := strings.ToUpper(trimmed)
+	if upper == "RING" || strings.HasPrefix(upper, "+CLIP:") {
+		w.handleCallHistoryURC(trimmed)
+	}
+	if upper == "NO CARRIER" || upper == "BUSY" || upper == "NO ANSWER" {
+		w.handleCallEndURC(upper)
+	}
+	if upper == "CONNECT" {
+		w.MarkCallAnswered()
 	}
 
 	if w.shouldHandleCallURC(line) {
@@ -844,7 +945,7 @@ func (w *ModemWorker) setCallStateWithMeta(state, reason string, update func(*ca
 		return
 	}
 
-	w.callMu.Lock()
+	w.callHistoryMu.Lock()
 	prev := w.call
 	next := prev
 	if state != "" {
@@ -857,12 +958,12 @@ func (w *ModemWorker) setCallStateWithMeta(state, reason string, update func(*ca
 		update(&next)
 	}
 	if next == prev {
-		w.callMu.Unlock()
+		w.callHistoryMu.Unlock()
 		return
 	}
 	next.UpdatedAt = time.Now()
 	w.call = next
-	w.callMu.Unlock()
+	w.callHistoryMu.Unlock()
 
 	if prev.State != next.State {
 		logger.Log.Infof("[%s] Call state changed: %s -> %s (%s)", w.PortName, prev.State, next.State, next.Reason)
@@ -912,6 +1013,8 @@ func (w *ModemWorker) Dial(number string) error {
 		w.setCallStateWithMeta(callStateIdle, "dial_error", clearCallDetails)
 		return err
 	}
+
+	w.logCall(number, "outgoing")
 
 	w.setCallStateWithMeta(callStateInCall, "dial_ok", func(snapshot *callSnapshot) {
 		snapshot.Stat = 0
@@ -1015,7 +1118,7 @@ func (w *ModemWorker) IsUACReady() bool {
 }
 
 func (w *ModemWorker) probeUACEnabled() (bool, error) {
-	resp, err := w.ExecuteAT(`AT+QCFG="usbcfg"`, 5*time.Second)
+	resp, err := w.ExecuteAT(`AT+QCFG="usbcfg"`, 2*time.Second)
 	if err != nil {
 		return false, err
 	}
@@ -1081,11 +1184,6 @@ func (w *ModemWorker) IsBusy() bool {
 	w.busyMu.Lock()
 	defer w.busyMu.Unlock()
 	return w.busy
-}
-
-// SetOccupied prevents the polling loop from running while Manual AT commands are active
-func (w *ModemWorker) SetOccupied(occupied bool) {
-	w.SetBusy(occupied)
 }
 
 func (w *ModemWorker) ScanNetworks() ([]string, error) {
@@ -1355,4 +1453,308 @@ func getTpduAlphabet(t *tpdu.TPDU) string {
 	default:
 		return "unknown"
 	}
+}
+
+// handleCallHistoryURC logs incoming calls from RING/+CLIP unsolicited responses.
+// It tracks a per-modem ringing session so repeated RING/+CLIP URCs during one
+// call create only one database record. The session is finalized on NO CARRIER,
+// BUSY, NO ANSWER, or hang-up.
+func (w *ModemWorker) handleCallHistoryURC(line string) {
+	upper := strings.ToUpper(strings.TrimSpace(line))
+
+	w.callHistoryMu.Lock()
+	defer w.callHistoryMu.Unlock()
+
+	if upper == "RING" {
+		// If a session is already ringing/active, ignore repeated RING URCs.
+		if w.incomingActive {
+			return
+		}
+		// Start a new ringing session. Create a pending record marked "incoming";
+		// it will be converted to "missed" if the call ends without being answered.
+		w.incomingActive = true
+		w.incomingPhone = "Unknown"
+		w.incomingAnswered = false
+		w.incomingStart = time.Now()
+		w.lastClipTime = time.Now()
+		go w.createIncomingCall("Unknown")
+		return
+	}
+
+	if strings.HasPrefix(upper, "+CLIP:") {
+		num := "Unknown"
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) == 2 {
+			body := strings.TrimSpace(parts[1])
+			if idx := strings.Index(body, "\""); idx >= 0 {
+				rest := body[idx+1:]
+				if end := strings.Index(rest, "\""); end >= 0 {
+					if n := strings.TrimSpace(rest[:end]); n != "" {
+						num = n
+					}
+				}
+			}
+		}
+		w.lastClipTime = time.Now()
+		if !w.incomingActive {
+			// No prior RING; start a session now.
+			w.incomingActive = true
+			w.incomingPhone = num
+			w.incomingAnswered = false
+			w.incomingStart = time.Now()
+			go w.createIncomingCall(num)
+			return
+		}
+		// Update the phone number on the pending record if it was unknown.
+		if w.incomingPhone == "Unknown" && num != "Unknown" {
+			w.incomingPhone = num
+			if w.incomingRecordID != 0 {
+				go func(id uint, phone string) {
+					_ = w.callRepo.UpdatePhone(id, phone)
+				}(w.incomingRecordID, num)
+			}
+		}
+		return
+	}
+}
+
+func (w *ModemWorker) createIncomingCall(phone string) {
+	if w.callRepo == nil {
+		return
+	}
+	m := w.getModem()
+	if m == nil || m.ICCID == "" {
+		return
+	}
+	rec := &model.CallRecord{
+		ICCID:       m.ICCID,
+		PhoneNumber: phone,
+		Direction:   "incoming",
+		Timestamp:   time.Now(),
+	}
+	if err := w.callRepo.CreateLive(rec); err != nil {
+		logger.Log.Warnf("[%s] failed to log incoming call: %v", w.PortName, err)
+		return
+	}
+	w.callHistoryMu.Lock()
+	w.incomingRecordID = rec.ID
+	w.callHistoryMu.Unlock()
+	if fn := CallBroadcastFunc(); fn != nil {
+		fn(*rec)
+	}
+}
+
+// handleCallEndURC finalizes an incoming call session on disconnect.
+func (w *ModemWorker) handleCallEndURC(upper string) {
+	w.callHistoryMu.Lock()
+	defer w.callHistoryMu.Unlock()
+
+	if !w.incomingActive {
+		return
+	}
+	duration := int(time.Since(w.incomingStart).Seconds())
+	if duration < 0 {
+		duration = 0
+	}
+	id := w.incomingRecordID
+	answered := w.incomingAnswered
+	// Reset session state.
+	w.incomingActive = false
+	w.incomingPhone = ""
+	w.incomingRecordID = 0
+	w.incomingAnswered = false
+
+	if id == 0 {
+		return
+	}
+	if !answered {
+		// Missed call: convert the record to "missed".
+		go func(rid uint) {
+			if err := w.callRepo.UpdateDirection(rid, "missed"); err != nil {
+				logger.Log.Warnf("[%s] failed to mark call missed: %v", w.PortName, err)
+			}
+		}(id)
+	} else {
+		// Answered call: keep "incoming" and store duration.
+		go func(rid uint, dur int) {
+			_ = w.callRepo.UpdateDuration(rid, dur)
+		}(id, duration)
+	}
+}
+
+// HandleCallEnd finalizes the current incoming call session (exported wrapper).
+func (w *ModemWorker) HandleCallEnd(reason string) {
+	w.handleCallEndURC(strings.ToUpper(reason))
+}
+
+// MarkCallAnswered records that the current incoming call was answered.
+func (w *ModemWorker) MarkCallAnswered() {
+	w.callHistoryMu.Lock()
+	defer w.callHistoryMu.Unlock()
+	if w.incomingActive {
+		w.incomingAnswered = true
+	}
+}
+
+// LogOutgoingCall allows external callers (e.g. the API) to record an outgoing call.
+func (w *ModemWorker) LogOutgoingCall(number string) {
+	w.logCall(number, "outgoing")
+}
+
+// logCall persists a call record and broadcasts it (non-blocking).
+func (w *ModemWorker) logCall(phone, direction string) {
+	if w.callRepo == nil {
+		return
+	}
+	m := w.getModem()
+	if m == nil || m.ICCID == "" {
+		return
+	}
+	rec := &model.CallRecord{
+		ICCID:       m.ICCID,
+		PhoneNumber: phone,
+		Direction:   direction,
+		Timestamp:   time.Now(),
+	}
+	go func() {
+		if err := w.callRepo.Create(rec); err != nil {
+			logger.Log.Warnf("[%s] failed to log call: %v", w.PortName, err)
+			return
+		}
+		if fn := CallBroadcastFunc(); fn != nil {
+			fn(*rec)
+		}
+	}()
+}
+
+// SyncCallBuffers pulls call history from the modem's local storages (fallback).
+func (w *ModemWorker) SyncCallBuffers() {
+	m := w.getModem()
+	if m == nil || m.ICCID == "" {
+		return
+	}
+	iccid := m.ICCID
+
+	resp, err := w.ExecuteAT("AT+CPBS=?", 5*time.Second)
+	if err != nil {
+		logger.Log.Warnf("[%s] CPBS=? failed: %v", w.PortName, err)
+		return
+	}
+
+	storages := []struct {
+		key  string
+		dir  string
+	}{
+		{"MC", "missed"},
+		{"RC", "incoming"},
+		{"LD", "outgoing"},
+	}
+
+	for _, st := range storages {
+		if !strings.Contains(resp, st.key) {
+			continue
+		}
+		if _, err := w.ExecuteAT(fmt.Sprintf("AT+CPBS=\"%s\"", st.key), 5*time.Second); err != nil {
+			logger.Log.Debugf("[%s] CPBS=%s not supported: %v", w.PortName, st.key, err)
+			continue
+		}
+		capResp, err := w.ExecuteAT("AT+CPBR=?", 5*time.Second)
+		if err != nil {
+			continue
+		}
+		max := parseCPBRMax(capResp)
+		if max <= 0 {
+			continue
+		}
+		data, err := w.ExecuteAT(fmt.Sprintf("AT+CPBR=1,%d", max), 15*time.Second)
+		if err != nil {
+			logger.Log.Warnf("[%s] CPBR read failed: %v", w.PortName, err)
+			continue
+		}
+		for _, entry := range parseCPBREntries(data) {
+			rec := &model.CallRecord{
+				ICCID:       iccid,
+				PhoneNumber: entry.number,
+				Direction:   st.dir,
+				Timestamp:   entry.timestamp,
+			}
+			if err := w.callRepo.Create(rec); err != nil {
+				logger.Log.Warnf("[%s] failed to sync call entry: %v", w.PortName, err)
+			}
+		}
+	}
+	logger.Log.Infof("[%s] Call buffer sync complete", w.PortName)
+}
+
+type cpbrEntry struct {
+	number    string
+	timestamp time.Time
+}
+
+func parseCPBRMax(resp string) int {
+	// +CPBR: (1-50),...
+	for _, line := range strings.Split(resp, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CPBR:") {
+			continue
+		}
+		body := strings.TrimSpace(line[len("+CPBR:"):])
+		// find (1-N)
+		start := strings.Index(body, "(")
+		end := strings.Index(body, ")")
+		if start < 0 || end < 0 || end <= start {
+			continue
+		}
+		inner := body[start+1 : end]
+		parts := strings.Split(inner, "-")
+		if len(parts) == 2 {
+			n, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func parseCPBREntries(resp string) []cpbrEntry {
+	var out []cpbrEntry
+	for _, line := range strings.Split(resp, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CPBR:") {
+			continue
+		}
+		body := strings.TrimSpace(line[len("+CPBR:"):])
+		// Extract first quoted string as number.
+		num := ""
+		if idx := strings.Index(body, "\""); idx >= 0 {
+			rest := body[idx+1:]
+			if end := strings.Index(rest, "\""); end >= 0 {
+				num = strings.TrimSpace(rest[:end])
+			}
+		}
+		if num == "" {
+			continue
+		}
+		out = append(out, cpbrEntry{number: num, timestamp: time.Now()})
+	}
+	return out
+}
+
+// Call broadcast (mirrors SMSBroadcast).
+var (
+	callBroadcastMu sync.Mutex
+	callBroadcast   func(model.CallRecord)
+)
+
+func CallBroadcastFunc() func(model.CallRecord) {
+	callBroadcastMu.Lock()
+	defer callBroadcastMu.Unlock()
+	return callBroadcast
+}
+
+func SetCallBroadcast(fn func(model.CallRecord)) {
+	callBroadcastMu.Lock()
+	defer callBroadcastMu.Unlock()
+	callBroadcast = fn
 }

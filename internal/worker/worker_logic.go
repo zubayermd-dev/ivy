@@ -17,8 +17,12 @@ import (
 )
 
 func (w *ModemWorker) logicLoop() {
-	// Wait for init
-	time.Sleep(2 * time.Second)
+	// Wait for init to finish (or stop).
+	select {
+	case <-w.ready:
+	case <-w.stop:
+		return
+	}
 
 	intervalStr := config.AppConfig.Serial.ScanInterval
 	interval, err := time.ParseDuration(intervalStr)
@@ -51,6 +55,11 @@ func (w *ModemWorker) poll() {
 	if w.getModem() == nil {
 		return
 	}
+	// Only the primary (registered) worker polls signal/status.
+	// Secondary workers exist only to forward +CMTI URCs.
+	if w.getModem().ICCID != "" && !w.manager.IsRegisteredWorker(w.PortName, w.getModem().ICCID) {
+		return
+	}
 	if w.IsBusy() {
 		return
 	}
@@ -75,7 +84,9 @@ func (w *ModemWorker) checkOperator() {
 			// parts[0] = +COPS: 0,0,
 			// parts[1] = Chunghwa Telecom (Operator)
 			// parts[2] = ,7
+			w.modemMu.Lock()
 			w.modem.Operator = parts[1]
+			w.modemMu.Unlock()
 			// We delay saving to avoid aggressive DB writes, or just save
 			// w.repo.Upsert(w.modem)
 			// We are UPSERTING frequenly in signal check too.
@@ -89,7 +100,9 @@ func (w *ModemWorker) checkSignal() {
 	if regCode == "1" || regCode == "5" {
 		w.checkOperator()
 	} else if regCode != "" {
+		w.modemMu.Lock()
 		w.modem.Operator = ""
+		w.modemMu.Unlock()
 	}
 
 	resp, err := w.ExecuteAT("AT+CSQ", 2*time.Second)
@@ -116,8 +129,10 @@ func (w *ModemWorker) checkSignal() {
 					signal = int(float64(rssi) / 31.0 * 100.0)
 				}
 
+				w.modemMu.Lock()
 				w.modem.SignalStrength = signal
 				w.modem.LastSeen = time.Now()
+				w.modemMu.Unlock()
 			}
 		}
 	}
@@ -136,7 +151,9 @@ func (w *ModemWorker) checkRegistration() string {
 		return ""
 	}
 
+	w.modemMu.Lock()
 	w.modem.Registration = text
+	w.modemMu.Unlock()
 	return code
 }
 
@@ -310,12 +327,9 @@ func (w *ModemWorker) checkPendingSMS() {
 		logger.Log.Infof("[%s] SIM cleaned on startup", w.PortName)
 	}
 
-	// Also delete old messages from database that might be carrier re-deliveries
-	// (messages received in last 5 minutes before restart)
-	since := time.Now().Add(-5 * time.Minute)
-	if count := w.smsRepo.DeleteOlderThan(since); count > 0 {
-		logger.Log.Infof("[Cleanup] Removed %d recent messages (carrier re-deliveries)", count)
-	}
+	// Note: carrier re-deliveries are already handled by SMSRepository.Create,
+	// which deduplicates by phone + content + iccid within 48 hours.
+	// Do not bulk-delete recent messages here; that would remove legitimate ones.
 }
 
 func (w *ModemWorker) processPDUWithIndex(raw string, simIndex int) {
@@ -412,6 +426,10 @@ func (w *ModemWorker) processPDUWithIndex(raw string, simIndex int) {
 
 	// Trigger Webhook only for new (non-duplicate) messages
 	w.webhookService.Dispatch(sms)
+
+	if fn := SMSBroadcastFunc(); fn != nil {
+		fn(*sms)
+	}
 }
 
 func (w *ModemWorker) deleteReadMessages(lines []string) error {

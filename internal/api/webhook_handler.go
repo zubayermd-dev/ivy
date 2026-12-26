@@ -28,6 +28,20 @@ func (h *WebhookHandler) ListWebhooks(c *gin.Context) {
 	c.JSON(http.StatusOK, list)
 }
 
+func (h *WebhookHandler) ListWebhookLogs(c *gin.Context) {
+	iccid := c.Query("iccid")
+	var logs []model.WebhookLog
+	q := h.db.Model(&model.WebhookLog{})
+	if iccid != "" {
+		q = q.Joins("join webhooks on webhooks.id = webhook_logs.webhook_id").Where("webhooks.iccid = ?", iccid)
+	}
+	if err := q.Order("created_at desc").Find(&logs).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, logs)
+}
+
 func (h *WebhookHandler) CreateWebhook(c *gin.Context) {
 	var wh model.Webhook
 	if err := c.ShouldBindJSON(&wh); err != nil {
@@ -57,7 +71,11 @@ func (h *WebhookHandler) CreateWebhook(c *gin.Context) {
 
 func (h *WebhookHandler) DeleteWebhook(c *gin.Context) {
 	idStr := c.Param("id")
-	id, _ := strconv.Atoi(idStr)
+	id, err := strconv.Atoi(idStr)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook id"})
+		return
+	}
 	if err := h.db.Delete(&model.Webhook{}, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

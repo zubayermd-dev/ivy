@@ -28,6 +28,7 @@ let callLocalStream = null;
 let callWSState = 'idle';
 let callStatePollTimer = null;
 let modemSettingsRefreshTimer = null;
+let smsWS = null;
 
 function closeCallSignaling() {
     if (callLocalStream) {
@@ -301,11 +302,22 @@ function getFlagEmoji(countryCode) {
 
 $(document).ready(function () {
     // Dark mode
-    const savedTheme = localStorage.getItem('ivy_theme') || 'light';
-    document.documentElement.setAttribute('data-theme', savedTheme);
-    if (savedTheme === 'dark') {
+    const savedTheme = localStorage.getItem('ivy_theme');
+    const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const initialTheme = savedTheme || (systemDark ? 'dark' : 'light');
+    document.documentElement.setAttribute('data-theme', initialTheme);
+    if (initialTheme === 'dark') {
         $('#btn-theme-toggle').html('<i class="bi bi-sun"></i>');
     }
+
+    // Listen for system theme changes when no manual override
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function (e) {
+        if (!localStorage.getItem('ivy_theme')) {
+            const newTheme = e.matches ? 'dark' : 'light';
+            document.documentElement.setAttribute('data-theme', newTheme);
+            $('#btn-theme-toggle').html(e.matches ? '<i class="bi bi-sun"></i>' : '<i class="bi bi-moon"></i>');
+        }
+    });
 
     $('#btn-theme-toggle').click(function() {
         const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
@@ -323,6 +335,10 @@ $(document).ready(function () {
         if (smsAutoRefreshInterval) {
             clearInterval(smsAutoRefreshInterval);
             smsAutoRefreshInterval = null;
+        }
+        if (smsWS) {
+            smsWS.close();
+            smsWS = null;
         }
         $('#username').val('');
         $('#password').val('');
@@ -353,12 +369,28 @@ $(document).ready(function () {
         $('#' + id).removeClass('d-none');
 
         if (id === 'view-sms') loadSMS();
+        if (id === 'view-calls') loadCalls();
         if (id === 'view-modems') loadModems();
         if (id === 'view-apikeys') loadAPIKeys();
         if (id === 'view-users') loadUsers();
+        if (id === 'view-contacts') loadContacts();
+        if (id === 'view-metrics') loadMetrics();
+        if (id === 'view-totp') loadTOTP();
     });
 
     $('#btn-refresh-sms').click(() => loadSMS(1));
+    $('#btn-refresh-calls').click(() => loadCalls(1));
+    $('#calls-filter-direction').change(() => loadCalls(1));
+    $('#btn-sync-calls').click(() => {
+        const iccid = $('#calls-modem').val() || '';
+        $.ajax({
+            url: '/api/v1/modems/' + encodeURIComponent(iccid) + '/calls/sync',
+            type: 'POST',
+            headers: { 'Authorization': 'Bearer ' + auth.token },
+            success: function() { setTimeout(() => loadCalls(1), 2000); },
+            error: function(xhr) { alert('Sync failed: ' + (xhr.responseJSON?.error || 'Unknown')); }
+        });
+    });
     $('#sms-filter-modem').change(() => loadSMS(1));
     $('#sms-filter-type').change(() => loadSMS(1));
     $('#sms-search').on('input', debounce(() => loadSMS(1), 300));
@@ -448,6 +480,10 @@ $(document).ready(function () {
         $('#compose-char-count').text($(this).val().length);
     });
 
+    $('#compose-schedule-toggle').change(function () {
+        $('#compose-schedule-time-wrap').toggle($(this).is(':checked'));
+    });
+
     $('#btn-compose-send').click(function() {
         const iccid = $('#compose-modem').val();
         const phone = $('#compose-phone').val().trim();
@@ -466,9 +502,37 @@ $(document).ready(function () {
             return;
         }
 
+        const schedule = $('#compose-schedule-toggle').is(':checked');
+        const scheduleTime = $('#compose-schedule-time').val();
+
         const btn = $(this);
         btn.prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span> Sending...');
         $('#compose-status').text('');
+
+        if (schedule && scheduleTime) {
+            const sendAt = new Date(scheduleTime).toISOString();
+            $.ajax({
+                url: `/api/v1/sms/schedule`,
+                type: 'POST',
+                contentType: 'application/json',
+                headers: { 'Authorization': 'Bearer ' + auth.token },
+                data: JSON.stringify({ iccid: iccid, phone: phone, message: message, send_at: sendAt }),
+                success: function() {
+                    $('#compose-status').html('<span class="text-success">Scheduled!</span>');
+                    btn.prop('disabled', false).html('<i class="bi bi-send"></i> Send');
+                    setTimeout(() => {
+                        bootstrap.Modal.getInstance('#composeModal').hide();
+                        loadSMS(1);
+                    }, 1000);
+                },
+                error: function(xhr) {
+                    const msg = xhr.responseJSON?.error || 'Schedule failed';
+                    $('#compose-status').html(`<span class="text-danger">${msg}</span>`);
+                    btn.prop('disabled', false).html('<i class="bi bi-send"></i> Send');
+                }
+            });
+            return;
+        }
 
         $.ajax({
             url: `/api/v1/modems/${iccid}/send`,
@@ -529,6 +593,20 @@ $(document).ready(function () {
     });
 });
 
+function connectSMSWS() {
+    if (smsWS) return;
+    const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+    const token = encodeURIComponent(auth.token || '');
+    smsWS = new WebSocket(`${protocol}://${location.host}/api/v1/sms/ws?token=${token}`);
+    smsWS.onmessage = function () {
+        loadSMS(currentSMSPage);
+    };
+    smsWS.onclose = function () {
+        smsWS = null;
+        setTimeout(connectSMSWS, 5000);
+    };
+}
+
 function checkAuth() {
     if (!auth.username) {
         $('#login-app').removeClass('d-none');
@@ -553,6 +631,7 @@ function checkAuth() {
     renderMCPExamples();
     loadModems(); // Preload for filter
     loadSMS();
+    connectSMSWS();
 }
 
 function doLogin() {
@@ -840,6 +919,33 @@ function renderPagination(total, page) {
     pag.append(btnNext);
 }
 
+function loadCalls(page = 1) {
+    const dir = $('#calls-filter-direction').val();
+    let url = `/api/v1/calls?page=${page}&limit=50`;
+    if (dir) url += `&direction=${encodeURIComponent(dir)}`;
+    $.ajax({
+        url: url,
+        type: 'GET',
+        headers: { 'Authorization': 'Bearer ' + auth.token },
+        success: function (res) {
+            const tbody = $('#calls-list');
+            tbody.empty();
+            (res.data || []).forEach(c => {
+                const badge = c.direction === 'incoming' ? 'badge-received' :
+                              c.direction === 'outgoing' ? 'badge-sent' : 'badge-unread';
+                const tr = `<tr>
+                    <td>${c.phone_number}</td>
+                    <td><span class="badge ${badge}">${c.direction}</span></td>
+                    <td>${new Date(c.timestamp).toLocaleString()}</td>
+                    <td>${c.duration || '-'}</td>
+                </tr>`;
+                tbody.append(tr);
+            });
+        },
+        error: function() { $('#calls-list').html('<tr><td colspan="4">Failed to load</td></tr>'); }
+    });
+}
+
 function loadModems() {
     $.get('/api/v1/modems', function (data) {
         const select = $('#sms-filter-modem');
@@ -953,6 +1059,48 @@ function loadUsers() {
                 </tr>
             `);
         });
+    });
+}
+
+function loadContacts() {
+    $.get('/api/v1/contacts', function (data) {
+        const body = $('#contact-list-body');
+        body.empty();
+        data.forEach(c => {
+            body.append(`
+                <tr>
+                    <td>${escapeHTML(c.name)}</td>
+                    <td>${escapeHTML(c.phone)}</td>
+                    <td>
+                        <button class="btn btn-sm btn-danger" onclick="deleteContact(${parseInt(c.id) || 0})">Del</button>
+                    </td>
+                </tr>
+            `);
+        });
+    });
+}
+
+window.showAddContact = function () {
+    const name = prompt('Contact name');
+    const phone = prompt('Phone number');
+    if (!name || !phone) return;
+    $.ajax({
+        url: '/api/v1/contacts',
+        method: 'POST',
+        contentType: 'application/json',
+        headers: { 'Authorization': 'Bearer ' + auth.token },
+        data: JSON.stringify({ name, phone }),
+        success: function () { loadContacts(); }
+    });
+}
+
+window.deleteContact = function (id) {
+    if (!confirm('Delete contact?')) return;
+    $.ajax({
+        url: `/api/v1/contacts/${id}`,
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer ' + auth.token },
+        success: function () { loadContacts(); }
     });
 }
 
@@ -1263,6 +1411,87 @@ function loadWebhooks(iccid) {
                 </tr>
             `);
         });
+    });
+}
+
+function loadMetrics() {
+    $.get('/api/v1/metrics', function (data) {
+        $('#metrics-content').text(data);
+    });
+}
+
+function loadTOTP() {
+    $('#totp-status').text('');
+    $('#totp-secret').text('');
+    $('#totp-qr').empty();
+}
+
+window.enableTOTP = function () {
+    $.ajax({
+        url: '/api/v1/users/totp/enable',
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + auth.token },
+        success: function (data) {
+            $('#totp-secret').text('Secret: ' + data.secret);
+            $('#totp-qr').html('<img src="https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=' + encodeURIComponent(data.url) + '" />');
+            $('#totp-status').html('<span class="text-success">TOTP secret generated. Scan the QR and enter a code to verify.</span>');
+        },
+        error: function (xhr) {
+            $('#totp-status').html('<span class="text-danger">' + (xhr.responseJSON?.error || 'Enable failed') + '</span>');
+        }
+    });
+}
+
+window.verifyTOTP = function () {
+    const code = $('#totp-code').val().trim();
+    if (!code) return;
+    $.ajax({
+        url: '/api/v1/users/totp/verify',
+        method: 'POST',
+        contentType: 'application/json',
+        headers: { 'Authorization': 'Bearer ' + auth.token },
+        data: JSON.stringify({ code: code }),
+        success: function () {
+            $('#totp-status').html('<span class="text-success">TOTP enabled!</span>');
+        },
+        error: function (xhr) {
+            $('#totp-status').html('<span class="text-danger">' + (xhr.responseJSON?.error || 'Verify failed') + '</span>');
+        }
+    });
+}
+
+window.disableTOTP = function () {
+    if (!confirm('Disable TOTP?')) return;
+    $.ajax({
+        url: '/api/v1/users/totp/disable',
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + auth.token },
+        success: function () {
+            $('#totp-status').html('<span class="text-success">TOTP disabled.</span>');
+            $('#totp-secret').text('');
+            $('#totp-qr').empty();
+        },
+        error: function (xhr) {
+            $('#totp-status').html('<span class="text-danger">' + (xhr.responseJSON?.error || 'Disable failed') + '</span>');
+        }
+    });
+}
+
+window.loadWebhookLogs = function (iccid) {
+    $.get('/api/v1/webhooks/logs?iccid=' + iccid, function (data) {
+        const body = $('#wh-logs-body');
+        body.empty();
+        data.forEach(l => {
+            body.append(`
+                <tr>
+                    <td>${parseInt(l.attempt) || 0}</td>
+                    <td>${parseInt(l.status) || 0}</td>
+                    <td>${escapeHTML(l.response || '')}</td>
+                    <td>${escapeHTML(l.created_at || '')}</td>
+                </tr>
+            `);
+        });
+        $('#wh-logs-wrap').removeClass('d-none');
     });
 }
 

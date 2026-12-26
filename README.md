@@ -2,6 +2,7 @@
   <img src="https://img.shields.io/badge/Go-1.25-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go">
   <img src="https://img.shields.io/badge/License-GPL%203.0-blue?style=for-the-badge" alt="License">
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-ffd43b?style=for-the-badge&logo=linux&logoColor=white" alt="Platform">
+  <img src="https://img.shields.io/badge/Version-1.2.0-2ea44f?style=for-the-badge" alt="Version">
 </p>
 
 <h1 align="center">Ivy</h1>
@@ -58,6 +59,12 @@ Ivy is designed for developers, hobbyists, and anyone who needs a self-hosted SM
 - **Huawei Modem Support** — Extended ICCID detection for Huawei EG162G and similar
 - **SMS Deduplication** — Prevents duplicate webhook fires
 - **Security Fixes** — XSS protection, JWT secrets, input validation, permission checks
+- **Call List** — Call history with incoming, outgoing, and missed call tracking
+- **SMS Broadcast** — Send one SMS to many recipients at once
+- **Contact Book** — Manage and reuse contacts
+- **SMS WebSocket** — Real-time SMS push to the dashboard
+- **CLI Tool** — Command-line client for Ivy (cmd/ivy-cli)
+- **Modem Stability** — Probe retry, worker lifecycle tracking, secondary-port handling
 
 ---
 
@@ -173,6 +180,9 @@ TOKEN=<jwt_token>
 | `DELETE` | `/api/v1/sms/phone?phone=X` | Delete conversation |
 | `POST` | `/api/v1/sms/read` | Mark messages as read |
 | `POST` | `/api/v1/modems/:iccid/at` | Execute AT command |
+| `GET` | `/api/v1/calls` | List call history |
+| `POST` | `/api/v1/modems/:iccid/calls/sync` | Sync call history from modem |
+| `GET` | `/api/v1/calls/ws` | Call history WebSocket |
 
 ### Example: Send SMS
 

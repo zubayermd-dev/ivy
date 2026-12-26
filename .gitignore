@@ -17,3 +17,11 @@ config.yaml
 
 # System
 .DS_Store
+
+# Binaries
+ivy
+ivy-cli
+*.exe
+
+# Secrets
+.jwt_secret
